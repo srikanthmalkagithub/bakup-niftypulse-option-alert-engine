@@ -1,0 +1,125 @@
+﻿from dataclasses import dataclass
+
+from app.config import (
+    AppConfig,
+    GammaConfig,
+    MarketConfig,
+    RuntimeConfig,
+    ScalpingConfig,
+    TelegramConfig,
+)
+from app.models.market_data import MarketSnapshot, OHLC, OptionQuote, SpotQuote
+from app.services.exit_service import ExitService
+from app.services.signal_service import SignalService, is_market_open
+from app.services.telegram_service import TelegramService
+from app.strategies.gamma_strategy import GammaStrategy
+from app.strategies.scalping_strategy import ScalpingStrategy
+
+
+@dataclass
+class FakeMarketDataService:
+    snapshot: MarketSnapshot
+
+    def fetch_snapshot(self, include_watchlist: bool = False) -> MarketSnapshot:
+        return self.snapshot
+
+
+def _sample_config() -> AppConfig:
+    return AppConfig(
+        market=MarketConfig(
+            provider="kite",
+            api_key="x",
+            access_token="y",
+            underlying_symbol="NSE:NIFTY 50",
+            options_exchange="NFO",
+            expiry_code="30MAR",
+            strike_step=50,
+            strikes_each_side=3,
+        ),
+        telegram=TelegramConfig(
+            enabled=False,
+            bot_token="",
+            chat_id="",
+            gamma_bot_token="",
+            gamma_chat_id="",
+            scalp_bot_token="",
+            scalp_chat_id="",
+            dedupe_window_seconds=180,
+        ),
+        runtime=RuntimeConfig(
+            poll_seconds=60,
+            market_open_time="09:15",
+            market_close_time="15:30",
+            timezone="Asia/Kolkata",
+            mode="both",
+            log_level="INFO",
+            log_file="logs/app.log",
+        ),
+        gamma=GammaConfig(
+            enabled=True,
+            buy_min_score=6,
+            wait_min_score=4,
+            premium_min=5,
+            premium_max=20,
+            target_1_pct=0.2,
+            target_2_pct=0.35,
+            stoploss_pct=0.12,
+            trailing_stop_pct=0.1,
+            max_hold_minutes=45,
+            momentum_stall_cycles=4,
+            partial_exit_1_pct=0.4,
+            partial_exit_2_pct=0.4,
+            reversal_drop_pct=0.12,
+            invalidation_buffer_pct=0.0015,
+        ),
+        scalping=ScalpingConfig(
+            enabled=True,
+            premium_min=8,
+            premium_max=25,
+            target_pct=0.2,
+            stoploss_pct=0.1,
+            target2_multiplier=2.0,
+            trailing_stop_pct=0.08,
+            max_hold_minutes=12,
+            momentum_stall_cycles=3,
+            momentum_progress_pct=0.03,
+            breakdown_buffer_pct=0.0015,
+            time_exit_min_progress_pct=0.03,
+        ),
+    )
+
+
+def test_signal_service_run_cycle_both_modes():
+    config = _sample_config()
+    snapshot = MarketSnapshot(
+        index_name="NSE:NIFTY 50",
+        options_exchange="NFO",
+        spot=SpotQuote(symbol="NSE:NIFTY 50", last_price=22520.0, ohlc=OHLC(22400.0, 22600.0, 22350.0, 22530.0)),
+        call=OptionQuote(symbol="NIFTY30MAR22550CE", last_price=20.0, oi=1000, ohlc=OHLC(15, 22, 14, 20)),
+        put=OptionQuote(symbol="NIFTY30MAR22450PE", last_price=18.0, oi=1000, ohlc=OHLC(14, 21, 13, 18)),
+        all_options={},
+    )
+
+    service = SignalService(
+        config=config,
+        market_data=FakeMarketDataService(snapshot=snapshot),
+        telegram=TelegramService(config.telegram),
+        gamma_strategy=GammaStrategy(config.gamma),
+        scalping_strategy=ScalpingStrategy(config.scalping),
+        exit_service=ExitService(config.gamma, config.scalping),
+    )
+
+    signals = service.run_cycle("both")
+
+    assert len(signals) == 2
+    assert {s.strategy_name for s in signals} == {"gamma", "scalp"}
+
+
+def test_is_market_open():
+    import datetime
+
+    open_time = datetime.datetime(2026, 3, 25, 10, 0, 0)  # Wednesday
+    closed_time = datetime.datetime(2026, 3, 28, 10, 0, 0)  # Saturday
+
+    assert is_market_open(open_time, "09:15", "15:30")
+    assert not is_market_open(closed_time, "09:15", "15:30")
