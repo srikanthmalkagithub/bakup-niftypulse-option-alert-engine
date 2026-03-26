@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -42,6 +42,8 @@ class RuntimeConfig:
     mode: str
     log_level: str
     log_file: str
+    quote_stale_seconds: int
+    send_hold_alerts: bool
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,8 @@ class GammaConfig:
     partial_exit_2_pct: float
     reversal_drop_pct: float
     invalidation_buffer_pct: float
+    reentry_cooldown_minutes: int
+    reentry_min_move_pct: float
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,22 @@ class ScalpingConfig:
     momentum_progress_pct: float
     breakdown_buffer_pct: float
     time_exit_min_progress_pct: float
+    reentry_cooldown_minutes: int
+    reentry_min_move_pct: float
+
+
+@dataclass(frozen=True)
+class TrapFilterConfig:
+    trap_enabled: bool = True
+    block_threshold: float = 0.75
+    wait_threshold: float = 0.50
+    premium_spot_div_threshold: float = 0.40
+    weak_follow_through_threshold: float = 0.35
+    oi_trap_threshold: float = 0.40
+    vwap_trap_threshold: float = 0.45
+    reversal_risk_threshold: float = 0.50
+    confidence_penalty_high: float = 0.30
+    confidence_penalty_medium: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -86,6 +106,7 @@ class AppConfig:
     runtime: RuntimeConfig
     gamma: GammaConfig
     scalping: ScalpingConfig
+    trap_filter: TrapFilterConfig = field(default_factory=TrapFilterConfig)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -140,6 +161,8 @@ def load_config() -> AppConfig:
         mode=os.getenv("RUN_MODE", "both").strip().lower(),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
         log_file=os.getenv("LOG_FILE", "logs/app.log").strip(),
+        quote_stale_seconds=int(os.getenv("QUOTE_STALE_SECONDS", "180")),
+        send_hold_alerts=_env_bool("SEND_HOLD_ALERTS", False),
     )
 
     gamma = GammaConfig(
@@ -158,6 +181,8 @@ def load_config() -> AppConfig:
         partial_exit_2_pct=float(os.getenv("GAMMA_PARTIAL_EXIT_2_PCT", "0.40")),
         reversal_drop_pct=float(os.getenv("GAMMA_REVERSAL_DROP_PCT", "0.12")),
         invalidation_buffer_pct=float(os.getenv("GAMMA_INVALIDATION_BUFFER_PCT", "0.0015")),
+        reentry_cooldown_minutes=int(os.getenv("GAMMA_REENTRY_COOLDOWN_MINUTES", "15")),
+        reentry_min_move_pct=float(os.getenv("GAMMA_REENTRY_MIN_MOVE_PCT", "0.05")),
     )
 
     scalping = ScalpingConfig(
@@ -173,15 +198,31 @@ def load_config() -> AppConfig:
         momentum_progress_pct=float(os.getenv("SCALP_MOMENTUM_PROGRESS_PCT", "0.03")),
         breakdown_buffer_pct=float(os.getenv("SCALP_BREAKDOWN_BUFFER_PCT", "0.0015")),
         time_exit_min_progress_pct=float(os.getenv("SCALP_TIME_EXIT_MIN_PROGRESS_PCT", "0.03")),
+        reentry_cooldown_minutes=int(os.getenv("SCALP_REENTRY_COOLDOWN_MINUTES", "8")),
+        reentry_min_move_pct=float(os.getenv("SCALP_REENTRY_MIN_MOVE_PCT", "0.03")),
     )
 
-    validate_config(market, telegram, runtime, gamma, scalping)
+    trap_filter = TrapFilterConfig(
+        trap_enabled=_env_bool("TRAP_ENABLED", True),
+        block_threshold=float(os.getenv("TRAP_BLOCK_THRESHOLD", "0.75")),
+        wait_threshold=float(os.getenv("TRAP_WAIT_THRESHOLD", "0.50")),
+        premium_spot_div_threshold=float(os.getenv("TRAP_PREMIUM_SPOT_DIV_THRESHOLD", "0.40")),
+        weak_follow_through_threshold=float(os.getenv("TRAP_WEAK_FOLLOW_THROUGH_THRESHOLD", "0.35")),
+        oi_trap_threshold=float(os.getenv("TRAP_OI_TRAP_THRESHOLD", "0.40")),
+        vwap_trap_threshold=float(os.getenv("TRAP_VWAP_TRAP_THRESHOLD", "0.45")),
+        reversal_risk_threshold=float(os.getenv("TRAP_REVERSAL_RISK_THRESHOLD", "0.50")),
+        confidence_penalty_high=float(os.getenv("TRAP_CONFIDENCE_PENALTY_HIGH", "0.30")),
+        confidence_penalty_medium=float(os.getenv("TRAP_CONFIDENCE_PENALTY_MEDIUM", "0.15")),
+    )
+
+    validate_config(market, telegram, runtime, gamma, scalping, trap_filter)
     return AppConfig(
         market=market,
         telegram=telegram,
         runtime=runtime,
         gamma=gamma,
         scalping=scalping,
+        trap_filter=trap_filter,
     )
 
 
@@ -191,6 +232,7 @@ def validate_config(
     runtime: RuntimeConfig,
     gamma: GammaConfig,
     scalping: ScalpingConfig,
+    trap_filter: TrapFilterConfig,
 ) -> None:
     """Perform startup validation to fail fast on unsafe settings."""
     if market.provider != "kite":
@@ -228,6 +270,9 @@ def validate_config(
     if runtime.poll_seconds <= 0:
         raise ValueError("POLL_SECONDS must be greater than 0.")
 
+    if runtime.quote_stale_seconds <= 0:
+        raise ValueError("QUOTE_STALE_SECONDS must be greater than 0.")
+
     if market.strike_step <= 0:
         raise ValueError("STRIKE_STEP must be greater than 0.")
 
@@ -252,12 +297,23 @@ def validate_config(
         "GAMMA_PARTIAL_EXIT_2_PCT": gamma.partial_exit_2_pct,
         "GAMMA_REVERSAL_DROP_PCT": gamma.reversal_drop_pct,
         "GAMMA_INVALIDATION_BUFFER_PCT": gamma.invalidation_buffer_pct,
+        "GAMMA_REENTRY_MIN_MOVE_PCT": gamma.reentry_min_move_pct,
         "SCALP_TARGET_PCT": scalping.target_pct,
         "SCALP_STOPLOSS_PCT": scalping.stoploss_pct,
         "SCALP_TRAILING_STOP_PCT": scalping.trailing_stop_pct,
         "SCALP_MOMENTUM_PROGRESS_PCT": scalping.momentum_progress_pct,
         "SCALP_BREAKDOWN_BUFFER_PCT": scalping.breakdown_buffer_pct,
         "SCALP_TIME_EXIT_MIN_PROGRESS_PCT": scalping.time_exit_min_progress_pct,
+        "SCALP_REENTRY_MIN_MOVE_PCT": scalping.reentry_min_move_pct,
+        "TRAP_BLOCK_THRESHOLD": trap_filter.block_threshold,
+        "TRAP_WAIT_THRESHOLD": trap_filter.wait_threshold,
+        "TRAP_PREMIUM_SPOT_DIV_THRESHOLD": trap_filter.premium_spot_div_threshold,
+        "TRAP_WEAK_FOLLOW_THROUGH_THRESHOLD": trap_filter.weak_follow_through_threshold,
+        "TRAP_OI_TRAP_THRESHOLD": trap_filter.oi_trap_threshold,
+        "TRAP_VWAP_TRAP_THRESHOLD": trap_filter.vwap_trap_threshold,
+        "TRAP_REVERSAL_RISK_THRESHOLD": trap_filter.reversal_risk_threshold,
+        "TRAP_CONFIDENCE_PENALTY_HIGH": trap_filter.confidence_penalty_high,
+        "TRAP_CONFIDENCE_PENALTY_MEDIUM": trap_filter.confidence_penalty_medium,
     }.items():
         _in_unit_interval(name, value)
 
@@ -266,3 +322,9 @@ def validate_config(
 
     if gamma.momentum_stall_cycles < 1 or scalping.momentum_stall_cycles < 1:
         raise ValueError("Momentum stall cycles must be >= 1.")
+
+    if gamma.reentry_cooldown_minutes < 0 or scalping.reentry_cooldown_minutes < 0:
+        raise ValueError("Reentry cooldown minutes must be >= 0.")
+
+    if trap_filter.wait_threshold > trap_filter.block_threshold:
+        raise ValueError("TRAP_WAIT_THRESHOLD must be <= TRAP_BLOCK_THRESHOLD.")

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from dataclasses import dataclass
 from typing import Dict, Mapping
 
@@ -20,6 +20,7 @@ class SpotQuote:
     symbol: str
     last_price: float
     ohlc: OHLC
+    quote_time: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class OptionQuote:
     oi: int
     ohlc: OHLC
     expiry: date | None = None
+    quote_time: datetime | None = None
 
 
 @dataclass(frozen=True)

@@ -23,6 +23,8 @@ def _gamma_config() -> GammaConfig:
         partial_exit_2_pct=0.4,
         reversal_drop_pct=0.12,
         invalidation_buffer_pct=0.0015,
+        reentry_cooldown_minutes=15,
+        reentry_min_move_pct=0.05,
     )
 
 
@@ -40,6 +42,8 @@ def _scalp_config() -> ScalpingConfig:
         momentum_progress_pct=0.03,
         breakdown_buffer_pct=0.0015,
         time_exit_min_progress_pct=0.03,
+        reentry_cooldown_minutes=8,
+        reentry_min_move_pct=0.03,
     )
 
 
@@ -80,8 +84,8 @@ def test_scalp_exit_target_hit():
         metadata={"entry_spot": 22520.0, "trade_side": "CE", "vwap_proxy": "ABOVE"},
     )
 
-    service.evaluate(entry, _snapshot(10.0))
-    exit_signal = service.evaluate(entry, _snapshot(12.1))
+    service.evaluate_entry(entry)
+    exit_signal = service.evaluate_active("scalp", _snapshot(12.1))
 
     assert exit_signal.action == "SELL"
     assert "Target 1" in (exit_signal.exit_reason or "")
@@ -110,7 +114,7 @@ def test_gamma_hold_when_position_valid():
         },
     )
 
-    service.evaluate(entry, _snapshot(10.2))
-    hold_signal = service.evaluate(entry, _snapshot(10.4))
+    service.evaluate_entry(entry)
+    hold_signal = service.evaluate_active("gamma", _snapshot(10.4), context_signal=entry)
 
     assert hold_signal.action in {"HOLD", "SELL"}

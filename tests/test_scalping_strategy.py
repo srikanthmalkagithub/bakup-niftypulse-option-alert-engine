@@ -17,6 +17,8 @@ def _scalp_config() -> ScalpingConfig:
         momentum_progress_pct=0.03,
         breakdown_buffer_pct=0.0015,
         time_exit_min_progress_pct=0.03,
+        reentry_cooldown_minutes=8,
+        reentry_min_move_pct=0.03,
     )
 
 
@@ -35,6 +37,7 @@ def test_scalping_strategy_ce_buy_signal():
     signal = strategy.evaluate(snapshot)
 
     assert signal.strategy_name == "scalp"
+    assert "trap_analysis" in signal.metadata
     assert signal.action == "BUY"
     assert signal.entry_price == 20.0
     assert signal.target_1 == 24.0
@@ -56,4 +59,5 @@ def test_scalping_strategy_no_trade():
     signal = strategy.evaluate(snapshot)
 
     assert signal.action in {"WAIT", "NO TRADE"}
+    assert "trap_analysis" in signal.metadata
     assert signal.entry_price is None

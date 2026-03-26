@@ -9,6 +9,7 @@ from datetime import datetime
 
 from app.config import load_config
 from app.logger import setup_logging
+from app.services.replay_service import ReplayService
 from app.services.signal_service import SignalService, is_market_open
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,17 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Run a single cycle and exit",
     )
+    parser.add_argument(
+        "--replay-file",
+        default=None,
+        help="Path to replay input file (.csv or .json)",
+    )
+    parser.add_argument(
+        "--replay-mode",
+        choices=["gamma", "scalp", "both"],
+        default=None,
+        help="Replay mode strategy selection (defaults to --mode/RUN_MODE)",
+    )
     return parser.parse_args()
 
 
@@ -40,17 +52,19 @@ def main() -> None:
     mode = args.mode or config.runtime.mode
     service = SignalService.from_config(config)
 
+    if args.replay_file:
+        replay_mode = args.replay_mode or mode
+        replay = ReplayService(service)
+        replay.run(args.replay_file, replay_mode)
+        logger.info("Replay completed for file=%s mode=%s", args.replay_file, replay_mode)
+        return
+
     while True:
         try:
             now = datetime.now()
-            if not is_market_open(now, config.runtime.market_open_time, config.runtime.market_close_time):
-                logger.info("Market closed (%s). Waiting...", now.strftime("%Y-%m-%d %H:%M:%S"))
-                if args.once:
-                    return
-                time.sleep(config.runtime.poll_seconds)
-                continue
+            market_open = is_market_open(now, config.runtime.market_open_time, config.runtime.market_close_time)
 
-            signals = service.run_cycle(mode)
+            signals = service.run_cycle(mode, market_open=market_open)
             logger.info("Cycle complete with %d signal(s)", len(signals))
 
             if args.once:

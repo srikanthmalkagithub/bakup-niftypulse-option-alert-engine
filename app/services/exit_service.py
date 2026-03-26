@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
 
 from app.config import GammaConfig, ScalpingConfig
@@ -21,23 +21,92 @@ class ExitService:
     gamma_config: GammaConfig
     scalp_config: ScalpingConfig
     positions: Dict[str, Position] = field(default_factory=dict)
+    recent_exits: Dict[str, dict] = field(default_factory=dict)
 
-    def evaluate(self, entry_signal: Signal, snapshot: MarketSnapshot) -> Signal:
-        """Evaluate and return final action signal (entry/hold/exit)."""
+    def has_active_position(self, strategy: str) -> bool:
+        return strategy in self.positions
+
+    def set_state(self, positions: Dict[str, Position], recent_exits: Dict[str, dict]) -> None:
+        self.positions = dict(positions)
+        self.recent_exits = dict(recent_exits)
+
+    def get_state(self) -> tuple[Dict[str, Position], Dict[str, dict]]:
+        return self.positions, self.recent_exits
+
+    def evaluate_entry(self, entry_signal: Signal) -> Signal:
+        """Handle entry signal when no active position exists."""
         strategy = entry_signal.strategy_name
-        position = self.positions.get(strategy)
+        if self.has_active_position(strategy):
+            return Signal(
+                strategy_name=strategy,
+                symbol=entry_signal.symbol,
+                index_name=entry_signal.index_name,
+                strike=entry_signal.strike,
+                option_type=entry_signal.option_type,
+                entry_price=entry_signal.entry_price,
+                stop_loss=entry_signal.stop_loss,
+                target_1=entry_signal.target_1,
+                target_2=entry_signal.target_2,
+                confidence=0.3,
+                action="WAIT",
+                reason="Active position exists; entry skipped",
+                metadata={**entry_signal.metadata, "decision": "WAIT"},
+            )
 
+        if entry_signal.action == "BUY" and entry_signal.entry_price is not None:
+            blocked_reason = self._reentry_block_reason(entry_signal)
+            if blocked_reason:
+                return Signal(
+                    strategy_name=strategy,
+                    symbol=entry_signal.symbol,
+                    index_name=entry_signal.index_name,
+                    strike=entry_signal.strike,
+                    option_type=entry_signal.option_type,
+                    entry_price=entry_signal.entry_price,
+                    stop_loss=entry_signal.stop_loss,
+                    target_1=entry_signal.target_1,
+                    target_2=entry_signal.target_2,
+                    confidence=0.35,
+                    action="WAIT",
+                    reason=blocked_reason,
+                    metadata={**entry_signal.metadata, "decision": "WAIT", "reentry_blocked": True},
+                )
+
+            opened = self._open_position(entry_signal)
+            logger.info("Opened %s position for %s at %.2f", strategy, opened.symbol, opened.entry_price)
+
+        return entry_signal
+
+    def evaluate_active(
+        self,
+        strategy: str,
+        snapshot: MarketSnapshot,
+        context_signal: Signal | None = None,
+    ) -> Signal:
+        """Evaluate active position and return HOLD/SELL action only."""
+        position = self.positions.get(strategy)
         if position is None:
-            if entry_signal.action == "BUY" and entry_signal.entry_price is not None:
-                opened = self._open_position(entry_signal)
-                logger.info("Opened %s position for %s at %.2f", strategy, opened.symbol, opened.entry_price)
-            return entry_signal
+            return Signal(
+                strategy_name=strategy,
+                symbol="-",
+                index_name=snapshot.index_name,
+                strike=None,
+                option_type=None,
+                entry_price=None,
+                stop_loss=None,
+                target_1=None,
+                target_2=None,
+                confidence=0.2,
+                action="WAIT",
+                reason="No active position",
+                metadata={"decision": "WAIT"},
+            )
 
         current_price = self._current_price(snapshot, position.symbol)
         if current_price is None:
             return self._position_signal(
                 position,
-                action="WAIT",
+                action="HOLD",
                 reason="Price unavailable for active position symbol",
                 snapshot=snapshot,
             )
@@ -50,7 +119,7 @@ class ExitService:
             return self._evaluate_scalp(position, snapshot, elapsed_minutes)
 
         if strategy == "gamma":
-            return self._evaluate_gamma(position, entry_signal, snapshot, elapsed_minutes)
+            return self._evaluate_gamma(position, context_signal, snapshot, elapsed_minutes)
 
         return self._position_signal(position, action="HOLD", reason="Unknown strategy; holding", snapshot=snapshot)
 
@@ -80,6 +149,32 @@ class ExitService:
         )
         self.positions[signal.strategy_name] = position
         return position
+
+    def _reentry_block_reason(self, signal: Signal) -> str | None:
+        strategy = signal.strategy_name
+        last_exit = self.recent_exits.get(strategy)
+        if not last_exit:
+            return None
+
+        if strategy == "gamma":
+            cooldown = self.gamma_config.reentry_cooldown_minutes
+            move_threshold = self.gamma_config.reentry_min_move_pct
+        else:
+            cooldown = self.scalp_config.reentry_cooldown_minutes
+            move_threshold = self.scalp_config.reentry_min_move_pct
+
+        exited_at: datetime = last_exit["timestamp"]
+        elapsed = datetime.now(timezone.utc) - exited_at
+        if elapsed < timedelta(minutes=cooldown):
+            return f"Re-entry cooldown active ({cooldown} min)"
+
+        last_exit_price = float(last_exit["price"])
+        if signal.entry_price is not None and last_exit_price > 0:
+            move_pct = abs((signal.entry_price - last_exit_price) / last_exit_price)
+            if move_pct < move_threshold:
+                return f"Re-entry blocked until price moves at least {move_threshold * 100:.1f}%"
+
+        return None
 
     @staticmethod
     def _current_price(snapshot: MarketSnapshot, symbol: str) -> Optional[float]:
@@ -145,7 +240,7 @@ class ExitService:
     def _evaluate_gamma(
         self,
         position: Position,
-        entry_signal: Signal,
+        context_signal: Signal | None,
         snapshot: MarketSnapshot,
         elapsed_minutes: float,
     ) -> Signal:
@@ -164,11 +259,11 @@ class ExitService:
         if position.current_price <= position.stop_loss:
             return self._close_position(position, "SELL", "Gamma invalidated: stop loss hit", snapshot)
 
-        if position.partial_exit_2_done is False and position.current_price >= position.target_2:
+        if not position.partial_exit_2_done and position.current_price >= position.target_2:
             position.partial_exit_2_done = True
             return self._partial_exit(position, cfg.partial_exit_2_pct, "Target 2 hit - partial booked", snapshot)
 
-        if position.partial_exit_1_done is False and position.current_price >= position.target_1:
+        if not position.partial_exit_1_done and position.current_price >= position.target_1:
             position.partial_exit_1_done = True
             return self._partial_exit(position, cfg.partial_exit_1_pct, "Target 1 hit - partial booked", snapshot)
 
@@ -186,7 +281,7 @@ class ExitService:
         if direction == "PE" and spot > entry_spot * (1 + cfg.invalidation_buffer_pct):
             return self._close_position(position, "SELL", "Underlying reclaimed breakdown level", snapshot)
 
-        checklist = entry_signal.metadata.get("checklist", {})
+        checklist = context_signal.metadata.get("checklist", {}) if context_signal else {}
         if isinstance(checklist, dict):
             if not checklist.get("oi_unwinding", True) or not checklist.get("volume", True):
                 return self._close_position(position, "SELL", "OI/volume confirmation disappeared", snapshot)
@@ -236,6 +331,11 @@ class ExitService:
         position.status = "CLOSED"
         position.exit_reason = reason
         pnl = ((position.current_price - position.entry_price) / position.entry_price) * 100
+        self.recent_exits[position.strategy_name] = {
+            "timestamp": datetime.now(timezone.utc),
+            "price": position.current_price,
+            "symbol": position.symbol,
+        }
         self.positions.pop(position.strategy_name, None)
 
         return Signal(

@@ -20,6 +20,8 @@ def _gamma_config() -> GammaConfig:
         partial_exit_2_pct=0.4,
         reversal_drop_pct=0.12,
         invalidation_buffer_pct=0.0015,
+        reentry_cooldown_minutes=15,
+        reentry_min_move_pct=0.05,
     )
 
 
@@ -38,6 +40,7 @@ def test_gamma_strategy_buy_signal():
     signal = strategy.evaluate(snapshot)
 
     assert signal.strategy_name == "gamma"
+    assert "trap_analysis" in signal.metadata
     assert signal.action in {"BUY", "WAIT", "NO TRADE"}
     if signal.action == "BUY":
         assert signal.entry_price is not None
@@ -60,3 +63,4 @@ def test_gamma_strategy_no_trade_when_flat():
     signal = strategy.evaluate(snapshot)
 
     assert signal.action in {"WAIT", "NO TRADE"}
+    assert "trap_analysis" in signal.metadata

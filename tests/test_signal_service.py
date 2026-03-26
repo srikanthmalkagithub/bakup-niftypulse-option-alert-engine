@@ -9,8 +9,10 @@ from app.config import (
     TelegramConfig,
 )
 from app.models.market_data import MarketSnapshot, OHLC, OptionQuote, SpotQuote
+from app.services.decision_engine import DecisionEngine
 from app.services.exit_service import ExitService
 from app.services.signal_service import SignalService, is_market_open
+from app.services.state_store import StateStore
 from app.services.telegram_service import TelegramService
 from app.strategies.gamma_strategy import GammaStrategy
 from app.strategies.scalping_strategy import ScalpingStrategy
@@ -54,6 +56,8 @@ def _sample_config() -> AppConfig:
             mode="both",
             log_level="INFO",
             log_file="logs/app.log",
+            quote_stale_seconds=180,
+            send_hold_alerts=False,
         ),
         gamma=GammaConfig(
             enabled=True,
@@ -71,6 +75,8 @@ def _sample_config() -> AppConfig:
             partial_exit_2_pct=0.4,
             reversal_drop_pct=0.12,
             invalidation_buffer_pct=0.0015,
+            reentry_cooldown_minutes=15,
+            reentry_min_move_pct=0.05,
         ),
         scalping=ScalpingConfig(
             enabled=True,
@@ -85,6 +91,8 @@ def _sample_config() -> AppConfig:
             momentum_progress_pct=0.03,
             breakdown_buffer_pct=0.0015,
             time_exit_min_progress_pct=0.03,
+            reentry_cooldown_minutes=8,
+            reentry_min_move_pct=0.03,
         ),
     )
 
@@ -100,13 +108,21 @@ def test_signal_service_run_cycle_both_modes():
         all_options={},
     )
 
+    exit_service = ExitService(config.gamma, config.scalping)
     service = SignalService(
         config=config,
         market_data=FakeMarketDataService(snapshot=snapshot),
         telegram=TelegramService(config.telegram),
         gamma_strategy=GammaStrategy(config.gamma),
         scalping_strategy=ScalpingStrategy(config.scalping),
-        exit_service=ExitService(config.gamma, config.scalping),
+        exit_service=exit_service,
+        decision_engine=DecisionEngine(
+            config=config,
+            exit_service=exit_service,
+            gamma_strategy=GammaStrategy(config.gamma),
+            scalping_strategy=ScalpingStrategy(config.scalping),
+        ),
+        state_store=StateStore("logs/test_state.json"),
     )
 
     signals = service.run_cycle("both")

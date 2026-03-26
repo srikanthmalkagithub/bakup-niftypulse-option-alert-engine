@@ -70,6 +70,7 @@ class MarketDataService:
             symbol=self.config.underlying_symbol,
             last_price=to_float(payload.get("last_price"), "spot.last_price"),
             ohlc=ohlc,
+            quote_time=self._to_datetime(payload.get("timestamp")) or self._to_datetime(payload.get("last_trade_time")),
         )
 
     def _parse_option(
@@ -85,6 +86,7 @@ class MarketDataService:
             oi=to_int(payload.get("oi", 0), f"{symbol}.oi"),
             ohlc=ohlc,
             expiry=expiry,
+            quote_time=self._to_datetime(payload.get("timestamp")) or self._to_datetime(payload.get("last_trade_time")),
         )
 
     def _parse_option_response(self, option_resp: Mapping[str, object]) -> Dict[str, OptionQuote]:
@@ -148,6 +150,23 @@ class MarketDataService:
         if isinstance(value, str):
             try:
                 return datetime.fromisoformat(value).date()
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _to_datetime(value: Any) -> datetime | None:
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, str):
+            raw = value.strip()
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    return datetime.strptime(raw, fmt)
+                except ValueError:
+                    continue
+            try:
+                return datetime.fromisoformat(raw)
             except ValueError:
                 return None
         return None
