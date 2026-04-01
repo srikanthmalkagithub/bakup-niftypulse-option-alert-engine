@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Dict, Tuple
 
 import requests
@@ -19,6 +20,31 @@ logger = logging.getLogger(__name__)
 class TelegramService:
     config: TelegramConfig
     _last_sent: Dict[Tuple[str, str, str], float] = field(default_factory=dict)
+
+    def _send_text(self, strategy_name: str, text: str, success_label: str) -> bool:
+        if not self.config.enabled:
+            logger.info("Telegram disabled; skipping %s for %s", success_label.lower(), strategy_name)
+            return False
+
+        bot_token, chat_id = self._route_for_strategy(strategy_name)
+        if not bot_token or not chat_id:
+            logger.error("No Telegram route configured for strategy=%s", strategy_name)
+            return False
+
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        payload = {
+            "chat_id": chat_id,
+            "text": text,
+        }
+
+        try:
+            response = requests.post(url, data=payload, timeout=10)
+            response.raise_for_status()
+            logger.info("%s delivered for %s", success_label, strategy_name)
+            return True
+        except requests.RequestException as exc:
+            logger.error("%s failed for %s: %s", success_label, strategy_name, exc)
+            return False
 
     def _signature(self, signal: Signal) -> Tuple[str, str, str]:
         return (
@@ -120,6 +146,28 @@ class TelegramService:
 
         return "\n".join(lines)
 
+    def format_startup_message(self, strategy_name: str, mode: str) -> str:
+        label = self._label_for_strategy(strategy_name, "START")
+        time_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        normalized_strategy = (strategy_name or "").strip().lower()
+
+        lines = [
+            f"{label} Monitoring Started",
+            "",
+            f"Time: {time_str}",
+            f"Run Mode: {mode}",
+            f"Strategy: {normalized_strategy}",
+            "Status: Live monitoring is now active.",
+        ]
+        return "\n".join(lines)
+
+    def send_startup_alert(self, strategy_name: str, mode: str) -> bool:
+        return self._send_text(
+            strategy_name,
+            self.format_startup_message(strategy_name, mode),
+            "Telegram startup alert",
+        )
+
     def send(self, signal: Signal) -> bool:
         if not self.config.enabled:
             logger.info("Telegram disabled; skipping alert for %s", signal.strategy_name)
@@ -129,22 +177,4 @@ class TelegramService:
             logger.info("Duplicate alert skipped for %s", signal.strategy_name)
             return False
 
-        bot_token, chat_id = self._route_for_strategy(signal.strategy_name)
-        if not bot_token or not chat_id:
-            logger.error("No Telegram route configured for strategy=%s", signal.strategy_name)
-            return False
-
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        payload = {
-            "chat_id": chat_id,
-            "text": self.format_signal(signal),
-        }
-
-        try:
-            response = requests.post(url, data=payload, timeout=10)
-            response.raise_for_status()
-            logger.info("Telegram alert delivered for %s", signal.strategy_name)
-            return True
-        except requests.RequestException as exc:
-            logger.error("Telegram delivery failed for %s: %s", signal.strategy_name, exc)
-            return False
+        return self._send_text(signal.strategy_name, self.format_signal(signal), "Telegram alert")

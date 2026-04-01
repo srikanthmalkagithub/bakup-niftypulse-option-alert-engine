@@ -83,6 +83,9 @@ class ScalpingConfig:
     time_exit_min_progress_pct: float
     reentry_cooldown_minutes: int
     reentry_min_move_pct: float
+    min_entry_score: int = 4
+    wait_entry_score: int = 2
+    min_spot_move_pct: float = 0.0015
 
 
 @dataclass(frozen=True)
@@ -200,6 +203,9 @@ def load_config() -> AppConfig:
         time_exit_min_progress_pct=float(os.getenv("SCALP_TIME_EXIT_MIN_PROGRESS_PCT", "0.03")),
         reentry_cooldown_minutes=int(os.getenv("SCALP_REENTRY_COOLDOWN_MINUTES", "8")),
         reentry_min_move_pct=float(os.getenv("SCALP_REENTRY_MIN_MOVE_PCT", "0.03")),
+        min_entry_score=int(os.getenv("SCALP_MIN_ENTRY_SCORE", "4")),
+        wait_entry_score=int(os.getenv("SCALP_WAIT_ENTRY_SCORE", "2")),
+        min_spot_move_pct=float(os.getenv("SCALP_MIN_SPOT_MOVE_PCT", "0.0015")),
     )
 
     trap_filter = TrapFilterConfig(
@@ -288,6 +294,9 @@ def validate_config(
     if scalping.premium_min > scalping.premium_max:
         raise ValueError("SCALP_PREMIUM_MIN must be <= SCALP_PREMIUM_MAX.")
 
+    if scalping.wait_entry_score > scalping.min_entry_score:
+        raise ValueError("SCALP_WAIT_ENTRY_SCORE must be <= SCALP_MIN_ENTRY_SCORE.")
+
     for name, value in {
         "GAMMA_TARGET_1_PCT": gamma.target_1_pct,
         "GAMMA_TARGET_2_PCT": gamma.target_2_pct,
@@ -305,6 +314,7 @@ def validate_config(
         "SCALP_BREAKDOWN_BUFFER_PCT": scalping.breakdown_buffer_pct,
         "SCALP_TIME_EXIT_MIN_PROGRESS_PCT": scalping.time_exit_min_progress_pct,
         "SCALP_REENTRY_MIN_MOVE_PCT": scalping.reentry_min_move_pct,
+        "SCALP_MIN_SPOT_MOVE_PCT": scalping.min_spot_move_pct,
         "TRAP_BLOCK_THRESHOLD": trap_filter.block_threshold,
         "TRAP_WAIT_THRESHOLD": trap_filter.wait_threshold,
         "TRAP_PREMIUM_SPOT_DIV_THRESHOLD": trap_filter.premium_spot_div_threshold,
@@ -322,6 +332,9 @@ def validate_config(
 
     if gamma.momentum_stall_cycles < 1 or scalping.momentum_stall_cycles < 1:
         raise ValueError("Momentum stall cycles must be >= 1.")
+
+    if scalping.min_entry_score < 1 or scalping.wait_entry_score < 0:
+        raise ValueError("Scalp score thresholds must be non-negative and entry score must be >= 1.")
 
     if gamma.reentry_cooldown_minutes < 0 or scalping.reentry_cooldown_minutes < 0:
         raise ValueError("Reentry cooldown minutes must be >= 0.")

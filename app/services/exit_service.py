@@ -33,6 +33,14 @@ class ExitService:
     def get_state(self) -> tuple[Dict[str, Position], Dict[str, dict]]:
         return self.positions, self.recent_exits
 
+    def active_position_symbols(self, strategies: list[str] | None = None) -> list[str]:
+        selected = set(strategies or self.positions.keys())
+        symbols: list[str] = []
+        for strategy, position in self.positions.items():
+            if strategy in selected and position.symbol and position.symbol != "-":
+                symbols.append(position.symbol)
+        return symbols
+
     def evaluate_entry(self, entry_signal: Signal) -> Signal:
         """Handle entry signal when no active position exists."""
         strategy = entry_signal.strategy_name
@@ -116,7 +124,7 @@ class ExitService:
         elapsed_minutes = max(0.0, (now - position.entry_time).total_seconds() / 60)
 
         if strategy == "scalp":
-            return self._evaluate_scalp(position, snapshot, elapsed_minutes)
+            return self._evaluate_scalp(position, snapshot, elapsed_minutes, context_signal)
 
         if strategy == "gamma":
             return self._evaluate_gamma(position, context_signal, snapshot, elapsed_minutes)
@@ -188,7 +196,13 @@ class ExitService:
             return snapshot.put.last_price
         return None
 
-    def _evaluate_scalp(self, position: Position, snapshot: MarketSnapshot, elapsed_minutes: float) -> Signal:
+    def _evaluate_scalp(
+        self,
+        position: Position,
+        snapshot: MarketSnapshot,
+        elapsed_minutes: float,
+        context_signal: Signal | None = None,
+    ) -> Signal:
         cfg = self.scalp_config
 
         if position.trailing_stop is not None:
@@ -204,6 +218,10 @@ class ExitService:
         spot = snapshot.spot.last_price
         open_price = snapshot.spot.ohlc.open
         vwap_state = vwap_proxy(spot, snapshot.spot.ohlc.high, snapshot.spot.ohlc.low)
+        active_bias = str(context_signal.metadata.get("active_bias", "")) if context_signal else ""
+        trap_analysis = context_signal.metadata.get("trap_analysis", {}) if context_signal else {}
+        trap_flags = trap_analysis.get("trap_flags", []) if isinstance(trap_analysis, dict) else []
+        trap_blocked = bool(trap_analysis.get("block_entry")) if isinstance(trap_analysis, dict) else False
 
         if position.current_price >= position.target_2:
             return self._close_position(position, "SELL", "Target 2 hit", snapshot)
@@ -216,6 +234,20 @@ class ExitService:
 
         if position.trailing_stop is not None and position.current_price <= position.trailing_stop:
             return self._close_position(position, "SELL", "Trailing stop hit", snapshot)
+
+        if trap_blocked and trap_flags:
+            return self._close_position(
+                position,
+                "SELL",
+                f"Trap risk triggered protective exit: {', '.join(trap_flags)}",
+                snapshot,
+            )
+
+        if position.option_type == "CE" and active_bias == "DOWN":
+            return self._close_position(position, "SELL", "Bullish thesis failed", snapshot)
+
+        if position.option_type == "PE" and active_bias == "UP":
+            return self._close_position(position, "SELL", "Bearish thesis failed", snapshot)
 
         if position.option_type == "CE" and vwap_state != "ABOVE":
             return self._close_position(position, "SELL", "Price fell back below VWAP", snapshot)
@@ -235,7 +267,7 @@ class ExitService:
         if elapsed_minutes >= cfg.max_hold_minutes and progress_pct < cfg.time_exit_min_progress_pct:
             return self._close_position(position, "SELL", "Time-based exit: no sufficient progress", snapshot)
 
-        return self._position_signal(position, "HOLD", "Trade valid, trend intact", snapshot)
+        return self._position_signal(position, "HOLD", "Open position remains valid", snapshot)
 
     def _evaluate_gamma(
         self,

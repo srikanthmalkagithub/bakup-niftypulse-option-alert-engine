@@ -59,6 +59,8 @@ def main() -> None:
         logger.info("Replay completed for file=%s mode=%s", args.replay_file, replay_mode)
         return
 
+    service.send_startup_alerts(mode)
+
     while True:
         try:
             now = datetime.now()

@@ -189,7 +189,7 @@ class DecisionEngine:
                 continue
 
             if active:
-                context = self.gamma_strategy.evaluate(snapshot) if strategy == "gamma" else None
+                context = self.gamma_strategy.evaluate(snapshot) if strategy == "gamma" else self.scalping_strategy.evaluate(snapshot)
                 exit_signal = self.exit_service.evaluate_active(strategy, snapshot, context)
                 final = self._normalize_active(exit_signal)
 

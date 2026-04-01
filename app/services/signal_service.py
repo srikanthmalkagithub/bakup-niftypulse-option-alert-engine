@@ -12,6 +12,7 @@ from app.models.signal import Signal
 from app.services.decision_engine import DecisionEngine, DecisionTrace
 from app.services.exit_service import ExitService
 from app.services.market_data_service import MarketDataService
+from app.services.signal_audit_service import SignalAuditService
 from app.services.state_store import StateStore
 from app.services.telegram_service import TelegramService
 from app.strategies.gamma_strategy import GammaStrategy
@@ -30,7 +31,9 @@ class SignalService:
     exit_service: ExitService
     decision_engine: DecisionEngine
     state_store: StateStore
+    signal_audit: SignalAuditService
     _last_action_sent: dict[str, str] = field(default_factory=dict)
+    _last_scalp_signature: tuple[str, str, str, int] | None = None
 
     @classmethod
     def from_config(cls, config: AppConfig) -> "SignalService":
@@ -55,6 +58,7 @@ class SignalService:
             exit_service=exit_service,
             decision_engine=decision_engine,
             state_store=state_store,
+            signal_audit=SignalAuditService(),
         )
 
     def _should_send(self, signal: Signal) -> tuple[bool, str]:
@@ -64,15 +68,45 @@ class SignalService:
         prev = self._last_action_sent.get(signal.strategy_name)
         self._last_action_sent[signal.strategy_name] = signal.action
 
+        if signal.strategy_name == "scalp":
+            signature = (
+                signal.action,
+                signal.symbol,
+                signal.reason,
+                int(round(signal.confidence * 100)),
+            )
+            if self._last_scalp_signature == signature:
+                return False, "Duplicate scalp alert suppressed"
+            self._last_scalp_signature = signature
+
         if signal.action == "WAIT" and prev == "WAIT" and signal.metadata.get("session_guard"):
             return False, "Repeated session-guard WAIT suppressed"
 
         return True, ""
 
+    def active_strategies(self, mode: str) -> list[str]:
+        strategies: list[str] = []
+
+        if mode in {"gamma", "both"} and self.config.gamma.enabled:
+            strategies.append("gamma")
+
+        if mode in {"scalp", "both"} and self.config.scalping.enabled:
+            strategies.append("scalp")
+
+        return strategies
+
+    def send_startup_alerts(self, mode: str) -> None:
+        for strategy_name in self.active_strategies(mode):
+            self.telegram.send_startup_alert(strategy_name, mode)
+
     def run_cycle(self, mode: str, market_open: bool = True) -> list[Signal]:
         """Run one polling cycle for selected strategies."""
         include_watchlist = mode in {"gamma", "both"}
-        snapshot = self.market_data.fetch_snapshot(include_watchlist=include_watchlist)
+        active_symbols = self.exit_service.active_position_symbols(self.active_strategies(mode))
+        snapshot = self.market_data.fetch_snapshot(
+            include_watchlist=include_watchlist,
+            extra_symbols=active_symbols,
+        )
         return self.run_cycle_with_snapshot(snapshot, mode=mode, market_open=market_open)
 
     def run_cycle_with_snapshot(self, snapshot: MarketSnapshot, mode: str, market_open: bool) -> list[Signal]:
@@ -99,7 +133,9 @@ class SignalService:
             )
 
             if should_send:
-                self.telegram.send(signal)
+                delivered = self.telegram.send(signal)
+                if delivered:
+                    self.signal_audit.record(signal)
 
         # Persist every cycle so restarts recover active positions and cooldown state.
         positions, recent_exits = self.exit_service.get_state()

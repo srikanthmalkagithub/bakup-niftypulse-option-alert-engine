@@ -1,6 +1,7 @@
 ﻿# Environment and secrets
 .env
 .env.*
+!.env.example
 
 # Python cache/build
 __pycache__/
@@ -9,6 +10,8 @@ __pycache__/
 *.pyd
 *.so
 .pytest_cache/
+pytest-cache-files-*/
+.tmp_pytest/
 .mypy_cache/
 .coverage
 htmlcov/

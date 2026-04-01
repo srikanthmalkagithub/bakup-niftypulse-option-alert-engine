@@ -54,6 +54,25 @@ class MarketDataService:
             )
         return instruments
 
+    def _merge_option_keys(self, base_keys: List[str], extra_symbols: List[str] | None = None) -> List[str]:
+        merged: list[str] = []
+        seen: set[str] = set()
+
+        for key in base_keys:
+            if key and key not in seen:
+                merged.append(key)
+                seen.add(key)
+
+        for symbol in extra_symbols or []:
+            if not symbol or symbol == "-":
+                continue
+            key = quote_key(self.config.options_exchange, symbol)
+            if key not in seen:
+                merged.append(key)
+                seen.add(key)
+
+        return merged
+
     def _safe_ohlc(self, raw: Mapping[str, object], name: str) -> OHLC:
         mapped = ensure_mapping(raw, name)
         ensure_ohlc(mapped, name)
@@ -283,7 +302,11 @@ class MarketDataService:
         chosen_expiry = selected_expiry.strftime("%d%b").upper()
         return call_symbol, put_symbol, chosen_expiry, selected_expiry
 
-    def fetch_snapshot(self, include_watchlist: bool = False) -> MarketSnapshot:
+    def fetch_snapshot(
+        self,
+        include_watchlist: bool = False,
+        extra_symbols: List[str] | None = None,
+    ) -> MarketSnapshot:
         """Fetch spot + nearest OTM CE/PE option quotes for strategy evaluation."""
         spot_resp = self._kite.quote([self.config.underlying_symbol])
         if self.config.underlying_symbol not in spot_resp:
@@ -294,14 +317,15 @@ class MarketDataService:
         call_symbol, put_symbol = self._option_symbols_for_spot(spot.last_price)
         requested_expiry = self.config.expiry_code
 
-        option_keys = [
+        base_option_keys = [
             quote_key(self.config.options_exchange, call_symbol),
             quote_key(self.config.options_exchange, put_symbol),
         ]
 
         if include_watchlist:
-            option_keys = self.build_option_watchlist(spot.last_price, expiry_code=requested_expiry)
+            base_option_keys = self.build_option_watchlist(spot.last_price, expiry_code=requested_expiry)
 
+        option_keys = self._merge_option_keys(base_option_keys, extra_symbols)
         option_resp = self._kite.quote(option_keys)
         all_options = self._parse_option_response(option_resp)
 
@@ -316,10 +340,11 @@ class MarketDataService:
                     detected_expiry_date.isoformat() if detected_expiry_date else "unknown-date",
                 )
 
-                option_keys = [
+                resolved_keys = [
                     quote_key(self.config.options_exchange, call_symbol),
                     quote_key(self.config.options_exchange, put_symbol),
                 ]
+                option_keys = self._merge_option_keys(resolved_keys, extra_symbols)
                 option_resp = self._kite.quote(option_keys)
                 all_options = self._parse_option_response(option_resp)
 

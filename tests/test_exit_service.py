@@ -91,6 +91,126 @@ def test_scalp_exit_target_hit():
     assert "Target 1" in (exit_signal.exit_reason or "")
 
 
+def test_scalp_hold_when_position_remains_valid():
+    service = ExitService(_gamma_config(), _scalp_config())
+
+    entry = Signal(
+        strategy_name="scalp",
+        symbol="NIFTY30MAR22550CE",
+        index_name="NSE:NIFTY 50",
+        strike=22550,
+        option_type="CE",
+        entry_price=10.0,
+        stop_loss=9.0,
+        target_1=12.0,
+        target_2=14.0,
+        confidence=0.8,
+        action="BUY",
+        timestamp=datetime.now(timezone.utc),
+        metadata={"entry_spot": 22520.0, "trade_side": "CE", "vwap_proxy": "ABOVE"},
+    )
+
+    service.evaluate_entry(entry)
+    hold_signal = service.evaluate_active("scalp", _snapshot(10.4), context_signal=Signal(
+        strategy_name="scalp",
+        symbol="-",
+        index_name="NSE:NIFTY 50",
+        strike=None,
+        option_type=None,
+        entry_price=None,
+        stop_loss=None,
+        target_1=None,
+        target_2=None,
+        confidence=0.5,
+        action="WAIT",
+        reason="context",
+        metadata={"active_bias": "UP", "trap_analysis": {"block_entry": False, "trap_flags": []}},
+    ))
+
+    assert hold_signal.action == "HOLD"
+    assert hold_signal.reason == "Open position remains valid"
+
+
+def test_scalp_exit_stop_loss_hit():
+    service = ExitService(_gamma_config(), _scalp_config())
+
+    entry = Signal(
+        strategy_name="scalp",
+        symbol="NIFTY30MAR22550CE",
+        index_name="NSE:NIFTY 50",
+        strike=22550,
+        option_type="CE",
+        entry_price=10.0,
+        stop_loss=9.0,
+        target_1=12.0,
+        target_2=14.0,
+        confidence=0.8,
+        action="BUY",
+        timestamp=datetime.now(timezone.utc),
+        metadata={"entry_spot": 22520.0, "trade_side": "CE", "vwap_proxy": "ABOVE"},
+    )
+
+    service.evaluate_entry(entry)
+    exit_signal = service.evaluate_active("scalp", _snapshot(8.9), context_signal=Signal(
+        strategy_name="scalp",
+        symbol="-",
+        index_name="NSE:NIFTY 50",
+        strike=None,
+        option_type=None,
+        entry_price=None,
+        stop_loss=None,
+        target_1=None,
+        target_2=None,
+        confidence=0.5,
+        action="WAIT",
+        reason="context",
+        metadata={"active_bias": "UP", "trap_analysis": {"block_entry": False, "trap_flags": []}},
+    ))
+
+    assert exit_signal.action == "SELL"
+    assert "Stop loss" in (exit_signal.exit_reason or "")
+
+
+def test_scalp_exit_when_opposite_bias_invalidates_trade():
+    service = ExitService(_gamma_config(), _scalp_config())
+
+    entry = Signal(
+        strategy_name="scalp",
+        symbol="NIFTY30MAR22550CE",
+        index_name="NSE:NIFTY 50",
+        strike=22550,
+        option_type="CE",
+        entry_price=10.0,
+        stop_loss=9.0,
+        target_1=12.0,
+        target_2=14.0,
+        confidence=0.8,
+        action="BUY",
+        timestamp=datetime.now(timezone.utc),
+        metadata={"entry_spot": 22520.0, "trade_side": "CE", "vwap_proxy": "ABOVE"},
+    )
+
+    service.evaluate_entry(entry)
+    exit_signal = service.evaluate_active("scalp", _snapshot(10.4), context_signal=Signal(
+        strategy_name="scalp",
+        symbol="-",
+        index_name="NSE:NIFTY 50",
+        strike=None,
+        option_type=None,
+        entry_price=None,
+        stop_loss=None,
+        target_1=None,
+        target_2=None,
+        confidence=0.5,
+        action="WAIT",
+        reason="context",
+        metadata={"active_bias": "DOWN", "trap_analysis": {"block_entry": False, "trap_flags": []}},
+    ))
+
+    assert exit_signal.action == "SELL"
+    assert exit_signal.exit_reason == "Bullish thesis failed"
+
+
 def test_gamma_hold_when_position_valid():
     service = ExitService(_gamma_config(), _scalp_config())
 

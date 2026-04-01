@@ -1,9 +1,11 @@
-﻿import json
+import json
+from pathlib import Path
 
 from app.config import AppConfig, GammaConfig, MarketConfig, RuntimeConfig, ScalpingConfig, TelegramConfig
 from app.services.decision_engine import DecisionEngine
 from app.services.exit_service import ExitService
 from app.services.replay_service import ReplayService
+from app.services.signal_audit_service import SignalAuditService
 from app.services.signal_service import SignalService
 from app.services.state_store import StateStore
 from app.services.telegram_service import TelegramService
@@ -16,7 +18,7 @@ class DummyMarketDataService:
         raise RuntimeError("Not used in replay test")
 
 
-def _service(tmp_path) -> SignalService:
+def _service(base_dir: Path) -> SignalService:
     config = AppConfig(
         market=MarketConfig("kite", "x", "y", "NSE:NIFTY 50", "NFO", "30MAR", 50, 3),
         telegram=TelegramConfig(False, "", "", "", "", "", "", 180),
@@ -35,12 +37,15 @@ def _service(tmp_path) -> SignalService:
         scalping_strategy=decision_engine.scalping_strategy,
         exit_service=exit_service,
         decision_engine=decision_engine,
-        state_store=StateStore(str(tmp_path / "state.json")),
+        state_store=StateStore(str(base_dir / "state.json")),
+        signal_audit=SignalAuditService(str(base_dir / "signal_audit")),
     )
 
 
-def test_replay_basic_execution(tmp_path):
-    replay_file = tmp_path / "replay.json"
+def test_replay_basic_execution():
+    base_dir = Path("logs/test_replay_service")
+    base_dir.mkdir(parents=True, exist_ok=True)
+    replay_file = base_dir / "replay.json"
     replay_file.write_text(
         json.dumps([
             {
@@ -62,7 +67,7 @@ def test_replay_basic_execution(tmp_path):
         encoding="utf-8",
     )
 
-    service = _service(tmp_path)
+    service = _service(base_dir)
     replay = ReplayService(service)
 
     outcomes = replay.run(str(replay_file), mode="both")
