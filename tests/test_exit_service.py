@@ -238,3 +238,105 @@ def test_gamma_hold_when_position_valid():
     hold_signal = service.evaluate_active("gamma", _snapshot(10.4), context_signal=entry)
 
     assert hold_signal.action in {"HOLD", "SELL"}
+
+
+def test_break_even_shift_after_partial_exit():
+    service = ExitService(_gamma_config(), _scalp_config())
+    entry = Signal(
+        strategy_name="gamma",
+        symbol="NIFTY30MAR22550CE",
+        index_name="NSE:NIFTY 50",
+        strike=22550,
+        option_type="CE",
+        entry_price=10.0,
+        stop_loss=8.8,
+        target_1=12.0,
+        target_2=13.5,
+        confidence=0.8,
+        action="BUY",
+        timestamp=datetime.now(timezone.utc),
+        metadata={"entry_spot": 22520.0, "direction": "CE", "execution_state": "ENTERED", "quantity_total": 2},
+    )
+    service.evaluate_entry(entry)
+    partial = service.evaluate_active("gamma", _snapshot(12.2), context_signal=entry)
+
+    assert partial.action == "SELL"
+    position = service.positions["gamma"]
+    assert position.stop_loss >= position.entry_price
+    assert position.quantity_remaining < position.quantity
+
+
+def test_failed_breakout_fast_exit():
+    service = ExitService(_gamma_config(), _scalp_config())
+    entry = Signal(
+        strategy_name="gamma",
+        symbol="NIFTY30MAR22550CE",
+        index_name="NSE:NIFTY 50",
+        strike=22550,
+        option_type="CE",
+        entry_price=10.0,
+        stop_loss=8.8,
+        target_1=12.0,
+        target_2=13.5,
+        confidence=0.8,
+        action="BUY",
+        timestamp=datetime.now(timezone.utc),
+        metadata={"entry_spot": 22520.0, "direction": "CE", "execution_state": "ENTERED"},
+    )
+    service.evaluate_entry(entry)
+    exit_signal = service.evaluate_active("gamma", _snapshot(10.3), context_signal=Signal(
+        strategy_name="gamma",
+        symbol="-",
+        index_name="NSE:NIFTY 50",
+        strike=None,
+        option_type=None,
+        entry_price=None,
+        stop_loss=None,
+        target_1=None,
+        target_2=None,
+        confidence=0.5,
+        action="WAIT",
+        reason="context",
+        metadata={"trigger_type": "FAILED_BREAKOUT_RISK"},
+    ))
+
+    assert exit_signal.action == "SELL"
+    assert "FAILED_BREAKOUT_RISK" in (exit_signal.exit_reason or "")
+
+
+def test_end_of_day_forced_exit():
+    service = ExitService(_gamma_config(), _scalp_config())
+    entry = Signal(
+        strategy_name="scalp",
+        symbol="NIFTY30MAR22550CE",
+        index_name="NSE:NIFTY 50",
+        strike=22550,
+        option_type="CE",
+        entry_price=10.0,
+        stop_loss=9.0,
+        target_1=12.0,
+        target_2=14.0,
+        confidence=0.8,
+        action="BUY",
+        timestamp=datetime.now(timezone.utc),
+        metadata={"entry_spot": 22520.0, "trade_side": "CE", "execution_state": "ENTERED"},
+    )
+    service.evaluate_entry(entry)
+    exit_signal = service.evaluate_active("scalp", _snapshot(10.2), context_signal=Signal(
+        strategy_name="scalp",
+        symbol="-",
+        index_name="NSE:NIFTY 50",
+        strike=None,
+        option_type=None,
+        entry_price=None,
+        stop_loss=None,
+        target_1=None,
+        target_2=None,
+        confidence=0.5,
+        action="WAIT",
+        reason="context",
+        metadata={"time_window_state": "ENTRY_CUTOFF", "active_bias": "UP", "trap_analysis": {"block_entry": False, "trap_flags": []}},
+    ))
+
+    assert exit_signal.action == "SELL"
+    assert exit_signal.exit_reason == "End-of-session forced exit"

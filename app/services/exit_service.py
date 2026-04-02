@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
 
-from app.config import GammaConfig, ScalpingConfig
+from app.config import ExecutionConfig, GammaConfig, ScalpingConfig
 from app.models.market_data import MarketSnapshot
 from app.models.position import Position
 from app.models.signal import Signal
@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 class ExitService:
     gamma_config: GammaConfig
     scalp_config: ScalpingConfig
+    execution_config: ExecutionConfig = field(default_factory=ExecutionConfig)
     positions: Dict[str, Position] = field(default_factory=dict)
     recent_exits: Dict[str, dict] = field(default_factory=dict)
 
@@ -149,11 +150,17 @@ class ExitService:
             target_1=float(signal.target_1 or signal.entry_price),
             target_2=float(signal.target_2 or signal.entry_price),
             trailing_stop=trailing,
-            quantity=1,
+            quantity=max(1, int(signal.metadata.get("quantity_total") or 1)),
             metadata={
+                **signal.metadata,
                 "entry_spot": signal.metadata.get("entry_spot"),
                 "direction": signal.metadata.get("direction") or signal.metadata.get("trade_side"),
             },
+            execution_state=str(signal.metadata.get("execution_state") or "ENTERED"),
+            execution_type=str(signal.metadata.get("execution_type") or "LIMIT"),
+            trigger_type=str(signal.metadata.get("trigger_type") or ""),
+            trigger_stage=str(signal.metadata.get("trigger_stage") or ""),
+            breakout_context=str(signal.metadata.get("breakout_state") or ""),
         )
         self.positions[signal.strategy_name] = position
         return position
@@ -222,12 +229,16 @@ class ExitService:
         trap_analysis = context_signal.metadata.get("trap_analysis", {}) if context_signal else {}
         trap_flags = trap_analysis.get("trap_flags", []) if isinstance(trap_analysis, dict) else []
         trap_blocked = bool(trap_analysis.get("block_entry")) if isinstance(trap_analysis, dict) else False
+        time_window_state = str(context_signal.metadata.get("time_window_state", "")) if context_signal else ""
+        trigger_type = str(context_signal.metadata.get("trigger_type", "")) if context_signal else ""
 
         if position.current_price >= position.target_2:
             return self._close_position(position, "SELL", "Target 2 hit", snapshot)
 
-        if position.current_price >= position.target_1:
-            return self._close_position(position, "SELL", "Target 1 hit", snapshot)
+        if position.current_price >= position.target_1 and not position.partial_exit_1_done:
+            position.partial_exit_1_done = True
+            self._move_to_break_even(position)
+            return self._partial_exit(position, self.execution_config.scalp_partial_exit_pct, "Target 1 hit - partial booked", snapshot)
 
         if position.current_price <= position.stop_loss:
             return self._close_position(position, "SELL", "Stop loss hit", snapshot)
@@ -242,6 +253,12 @@ class ExitService:
                 f"Trap risk triggered protective exit: {', '.join(trap_flags)}",
                 snapshot,
             )
+
+        if trigger_type == "FAILED_BREAKOUT_RISK":
+            return self._close_position(position, "SELL", "FAILED_BREAKOUT_RISK fast exit", snapshot)
+
+        if time_window_state == "ENTRY_CUTOFF":
+            return self._close_position(position, "SELL", "End-of-session forced exit", snapshot)
 
         if position.option_type == "CE" and active_bias == "DOWN":
             return self._close_position(position, "SELL", "Bullish thesis failed", snapshot)
@@ -297,6 +314,7 @@ class ExitService:
 
         if not position.partial_exit_1_done and position.current_price >= position.target_1:
             position.partial_exit_1_done = True
+            self._move_to_break_even(position)
             return self._partial_exit(position, cfg.partial_exit_1_pct, "Target 1 hit - partial booked", snapshot)
 
         if position.highest_price_after_entry >= position.entry_price * (1 + cfg.target_1_pct):
@@ -314,9 +332,17 @@ class ExitService:
             return self._close_position(position, "SELL", "Underlying reclaimed breakdown level", snapshot)
 
         checklist = context_signal.metadata.get("checklist", {}) if context_signal else {}
+        trigger_type = str(context_signal.metadata.get("trigger_type", "")) if context_signal else ""
+        time_window_state = str(context_signal.metadata.get("time_window_state", "")) if context_signal else ""
         if isinstance(checklist, dict):
             if not checklist.get("oi_unwinding", True) or not checklist.get("volume", True):
                 return self._close_position(position, "SELL", "OI/volume confirmation disappeared", snapshot)
+
+        if trigger_type == "FAILED_BREAKOUT_RISK":
+            return self._close_position(position, "SELL", "FAILED_BREAKOUT_RISK fast exit", snapshot)
+
+        if time_window_state == "ENTRY_CUTOFF":
+            return self._close_position(position, "SELL", "End-of-session forced exit", snapshot)
 
         if position.trailing_stop is not None and position.current_price <= position.trailing_stop:
             return self._close_position(position, "SELL", "Trailing stop hit", snapshot)
@@ -331,6 +357,11 @@ class ExitService:
 
     def _partial_exit(self, position: Position, partial_pct: float, reason: str, snapshot: MarketSnapshot) -> Signal:
         partial_pct = max(0.0, min(1.0, partial_pct))
+        partial_qty = max(1, int(round(position.quantity * partial_pct)))
+        partial_qty = min(partial_qty, position.quantity_remaining)
+        position.quantity_remaining = max(0, position.quantity_remaining - partial_qty)
+        position.realized_pnl += ((position.current_price - position.entry_price) / position.entry_price) * 100 * partial_qty
+        position.execution_state = "RUNNER_ACTIVE" if position.quantity_remaining > 0 else "CLOSED"
         pnl = ((position.current_price - position.entry_price) / position.entry_price) * 100
         return Signal(
             strategy_name=position.strategy_name,
@@ -356,6 +387,12 @@ class ExitService:
                 "entry": round(position.entry_price, 2),
                 "current": round(position.current_price, 2),
                 "pnl_pct": round(pnl, 2),
+                "quantity_total": position.quantity,
+                "quantity_remaining": position.quantity_remaining,
+                "execution_state": position.execution_state,
+                "trigger_type": position.trigger_type,
+                "breakout_state": position.breakout_context,
+                "direction": position.metadata.get("direction"),
             },
         )
 
@@ -367,6 +404,10 @@ class ExitService:
             "timestamp": datetime.now(timezone.utc),
             "price": position.current_price,
             "symbol": position.symbol,
+            "reason": reason,
+            "pnl_pct": round(pnl, 2),
+            "direction": position.metadata.get("direction"),
+            "breakout_state": position.metadata.get("breakout_state"),
         }
         self.positions.pop(position.strategy_name, None)
 
@@ -393,6 +434,12 @@ class ExitService:
                 "entry": round(position.entry_price, 2),
                 "current": round(position.current_price, 2),
                 "pnl_pct": round(pnl, 2),
+                "quantity_total": position.quantity,
+                "quantity_remaining": 0,
+                "execution_state": "CLOSED",
+                "trigger_type": position.trigger_type,
+                "breakout_state": position.breakout_context,
+                "direction": position.metadata.get("direction"),
             },
         )
 
@@ -421,5 +468,16 @@ class ExitService:
                 "entry": round(position.entry_price, 2),
                 "current": round(position.current_price, 2),
                 "pnl_pct": round(pnl, 2),
+                "quantity_total": position.quantity,
+                "quantity_remaining": position.quantity_remaining,
+                "execution_state": position.execution_state,
+                "trigger_type": position.trigger_type,
+                "breakout_state": position.breakout_context,
+                "direction": position.metadata.get("direction"),
             },
         )
+
+    def _move_to_break_even(self, position: Position) -> None:
+        buffer_multiplier = 1 + self.execution_config.break_even_buffer_pct
+        position.stop_loss = max(position.stop_loss, round(position.entry_price * buffer_multiplier, 2))
+        position.trailing_stop = max(position.trailing_stop or position.stop_loss, position.stop_loss)

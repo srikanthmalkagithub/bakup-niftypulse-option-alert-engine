@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
 from app.config import ScalpingConfig, TrapFilterConfig
 from app.logger import log_trap_decision
@@ -33,6 +34,98 @@ class ScalpingStrategy:
     config: ScalpingConfig
     trap_config: TrapFilterConfig = field(default_factory=TrapFilterConfig)
     trap_filter_service: TrapFilterService = field(default_factory=TrapFilterService)
+
+    @staticmethod
+    def _with_router_metadata(signal: Signal, routing_context: dict[str, Any] | None) -> Signal:
+        if not routing_context:
+            return signal
+
+        metadata = dict(signal.metadata)
+        metadata.update(routing_context.get("routing_metadata", {}))
+        metadata.update(routing_context.get("regime_metadata", {}))
+        metadata.update(routing_context.get("breakout_metadata", {}))
+        metadata.update(routing_context.get("combined_trap_metadata", {}))
+        metadata.update(routing_context.get("strategy_trigger_metadata", {}).get("scalp", {}))
+        return Signal(
+            strategy_name=signal.strategy_name,
+            symbol=signal.symbol,
+            index_name=signal.index_name,
+            strike=signal.strike,
+            option_type=signal.option_type,
+            entry_price=signal.entry_price,
+            stop_loss=signal.stop_loss,
+            target_1=signal.target_1,
+            target_2=signal.target_2,
+            confidence=signal.confidence,
+            action=signal.action,
+            current_price=signal.current_price,
+            trailing_stop=signal.trailing_stop,
+            exit_reason=signal.exit_reason,
+            partial_exit_percent=signal.partial_exit_percent,
+            unrealized_pnl=signal.unrealized_pnl,
+            timestamp=signal.timestamp,
+            reason=signal.reason,
+            metadata=metadata,
+        )
+
+    def _apply_routing_gate(
+        self,
+        snapshot: MarketSnapshot,
+        signal: Signal,
+        routing_context: dict[str, Any] | None,
+        enforce_routing: bool,
+    ) -> Signal:
+        merged = self._with_router_metadata(signal, routing_context)
+        if not enforce_routing or not routing_context:
+            return merged
+
+        route = routing_context.get("route_decision")
+        if route is None:
+            return merged
+
+        if route.manage_only or not route.allow_scalp:
+            reason = route.entry_block_reason or route.reason or "Scalp entry blocked by router"
+            return Signal(
+                strategy_name="scalp",
+                symbol="-",
+                index_name=snapshot.index_name,
+                strike=None,
+                option_type=None,
+                entry_price=None,
+                stop_loss=None,
+                target_1=None,
+                target_2=None,
+                confidence=max(0.2, merged.confidence - 0.15),
+                action="WAIT",
+                reason=reason,
+                metadata={**merged.metadata, "decision": "WAIT", "entry_allowed": False, "entry_block_reason": reason},
+            )
+
+        if not bool(merged.metadata.get("alignment_ok")):
+            preferred_action = str(merged.metadata.get("alignment_preferred_action") or "WAIT")
+            reason = str(merged.metadata.get("trigger_reason") or "Trigger alignment blocked scalp entry")
+            action = "NO TRADE" if preferred_action == "NO TRADE" else "WAIT"
+            return Signal(
+                strategy_name="scalp",
+                symbol="-",
+                index_name=snapshot.index_name,
+                strike=None,
+                option_type=None,
+                entry_price=None,
+                stop_loss=None,
+                target_1=None,
+                target_2=None,
+                confidence=max(0.2, min(merged.confidence, float(merged.metadata.get("trigger_confidence") or merged.confidence))),
+                action=action,
+                reason=reason,
+                metadata={
+                    **merged.metadata,
+                    "decision": action,
+                    "entry_allowed": False,
+                    "entry_block_reason": reason,
+                },
+            )
+        return merged
 
     def _score_candidate(
         self,
@@ -92,6 +185,7 @@ class ScalpingStrategy:
     ) -> dict:
         spot = snapshot.spot.last_price
         ohlc = snapshot.spot.ohlc
+        reward_to_risk = self.config.target_pct / max(self.config.stoploss_pct, 1e-6)
         return {
             "decision": "NO TRADE",
             "trade_side": selected.trade_side if selected else "NONE",
@@ -119,6 +213,9 @@ class ScalpingStrategy:
             "expiry_date": selected.expiry_date if selected else None,
             "ce_expiry_date": snapshot.call.expiry.isoformat() if snapshot.call.expiry else None,
             "pe_expiry_date": snapshot.put.expiry.isoformat() if snapshot.put.expiry else None,
+            "reward_to_risk": round(reward_to_risk, 2),
+            "block_if_too_extended": self.config.block_if_too_extended,
+            "max_premium_chase_pct": self.config.max_premium_chase_pct,
             "trap_analysis": trap_analysis,
         }
 
@@ -200,7 +297,12 @@ class ScalpingStrategy:
             metadata=metadata,
         )
 
-    def evaluate(self, snapshot: MarketSnapshot) -> Signal:
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        routing_context: dict[str, Any] | None = None,
+        enforce_routing: bool = True,
+    ) -> Signal:
         """Evaluate scalping conditions and produce structured entry signal output."""
         spot = snapshot.spot.last_price
         ohlc = snapshot.spot.ohlc
@@ -246,7 +348,7 @@ class ScalpingStrategy:
                 metadata=metadata,
             )
             log_trap_decision("scalp", action_before, trap_analysis, signal.action, signal.confidence)
-            return signal
+            return self._apply_routing_gate(snapshot, signal, routing_context, enforce_routing)
 
         if trap_analysis.block_entry and selected.score >= self.config.min_entry_score:
             signal = self._build_no_trade_signal(
@@ -256,7 +358,7 @@ class ScalpingStrategy:
                 metadata=metadata,
             )
             log_trap_decision("scalp", "BUY", trap_analysis, signal.action, signal.confidence)
-            return signal
+            return self._apply_routing_gate(snapshot, signal, routing_context, enforce_routing)
 
         if selected.score >= self.config.min_entry_score and not trap_analysis.downgrade_to_wait:
             reason = (
@@ -271,7 +373,7 @@ class ScalpingStrategy:
                 metadata=metadata,
             )
             log_trap_decision("scalp", "BUY", trap_analysis, signal.action, signal.confidence)
-            return signal
+            return self._apply_routing_gate(snapshot, signal, routing_context, enforce_routing)
 
         if trap_analysis.downgrade_to_wait and selected.score >= self.config.min_entry_score:
             reason = f"TRAP RISK: {trap_analysis.trap_type} - {trap_analysis.trap_reason}"
@@ -282,7 +384,7 @@ class ScalpingStrategy:
                 metadata=metadata,
             )
             log_trap_decision("scalp", "BUY", trap_analysis, signal.action, signal.confidence)
-            return signal
+            return self._apply_routing_gate(snapshot, signal, routing_context, enforce_routing)
 
         wait_reason = (
             f"{'Bullish' if active_bias == 'UP' else 'Bearish'} bias exists but "
@@ -295,4 +397,4 @@ class ScalpingStrategy:
             metadata=metadata,
         )
         log_trap_decision("scalp", action_before, trap_analysis, signal.action, signal.confidence)
-        return signal
+        return self._apply_routing_gate(snapshot, signal, routing_context, enforce_routing)

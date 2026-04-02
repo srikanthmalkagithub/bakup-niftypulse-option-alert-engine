@@ -20,6 +20,14 @@ class Position:
     target_2: float
     trailing_stop: Optional[float]
     quantity: int
+    quantity_remaining: int = 0
+    realized_pnl: float = 0.0
+    execution_state: str = "IDLE"
+    execution_type: str = "LIMIT"
+    trigger_type: str = ""
+    trigger_stage: str = ""
+    breakout_context: str = ""
+    targets_hit: list[str] = field(default_factory=list)
     entry_time: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     status: str = "OPEN"
     unrealized_pnl: float = 0.0
@@ -33,6 +41,8 @@ class Position:
     def __post_init__(self) -> None:
         if self.highest_price_after_entry <= 0:
             self.highest_price_after_entry = self.entry_price
+        if self.quantity_remaining <= 0:
+            self.quantity_remaining = self.quantity
 
     def update_price(self, price: float) -> None:
         self.current_price = price

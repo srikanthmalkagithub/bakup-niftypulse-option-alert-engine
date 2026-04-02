@@ -15,6 +15,7 @@ from app.services.market_data_service import MarketDataService
 from app.services.signal_audit_service import SignalAuditService
 from app.services.state_store import StateStore
 from app.services.telegram_service import TelegramService
+from app.services.wait_alert_suppression import WaitAlertSuppressor
 from app.strategies.gamma_strategy import GammaStrategy
 from app.strategies.scalping_strategy import ScalpingStrategy
 
@@ -32,12 +33,16 @@ class SignalService:
     decision_engine: DecisionEngine
     state_store: StateStore
     signal_audit: SignalAuditService
-    _last_action_sent: dict[str, str] = field(default_factory=dict)
+    _wait_alert_suppressor: WaitAlertSuppressor | None = None
     _last_scalp_signature: tuple[str, str, str, int] | None = None
+
+    def __post_init__(self) -> None:
+        if self._wait_alert_suppressor is None:
+            self._wait_alert_suppressor = WaitAlertSuppressor(self.config.alerting)
 
     @classmethod
     def from_config(cls, config: AppConfig) -> "SignalService":
-        exit_service = ExitService(config.gamma, config.scalping)
+        exit_service = ExitService(config.gamma, config.scalping, config.execution)
         state_store = StateStore()
         positions, recent_exits = state_store.load()
         exit_service.set_state(positions, recent_exits)
@@ -62,13 +67,17 @@ class SignalService:
         )
 
     def _should_send(self, signal: Signal) -> tuple[bool, str]:
+        if signal.action == "WAIT":
+            should_send, reason = self._wait_alert_suppressor.should_emit(signal)
+            if not should_send:
+                return False, reason
+        else:
+            self._wait_alert_suppressor.reset(signal.strategy_name, f"action changed to {signal.action}")
+
         if signal.action == "HOLD" and not self.config.runtime.send_hold_alerts:
             return False, "HOLD alerts disabled"
 
-        prev = self._last_action_sent.get(signal.strategy_name)
-        self._last_action_sent[signal.strategy_name] = signal.action
-
-        if signal.strategy_name == "scalp":
+        if signal.strategy_name == "scalp" and signal.action not in {"WAIT", "BUY", "SELL"}:
             signature = (
                 signal.action,
                 signal.symbol,
@@ -78,9 +87,6 @@ class SignalService:
             if self._last_scalp_signature == signature:
                 return False, "Duplicate scalp alert suppressed"
             self._last_scalp_signature = signature
-
-        if signal.action == "WAIT" and prev == "WAIT" and signal.metadata.get("session_guard"):
-            return False, "Repeated session-guard WAIT suppressed"
 
         return True, ""
 
@@ -109,9 +115,44 @@ class SignalService:
         )
         return self.run_cycle_with_snapshot(snapshot, mode=mode, market_open=market_open)
 
-    def run_cycle_with_snapshot(self, snapshot: MarketSnapshot, mode: str, market_open: bool) -> list[Signal]:
+    def run_cycle_with_snapshot(
+        self,
+        snapshot: MarketSnapshot,
+        mode: str,
+        market_open: bool,
+        snapshot_metadata: dict[str, object] | None = None,
+    ) -> list[Signal]:
         """Run decision cycle using provided snapshot (used by live and replay modes)."""
         signals, traces = self.decision_engine.evaluate_cycle(snapshot, mode, market_open)
+        snapshot_metadata = snapshot_metadata or {}
+
+        if snapshot_metadata:
+            enriched_signals: list[Signal] = []
+            for signal in signals:
+                enriched_signals.append(
+                    Signal(
+                        strategy_name=signal.strategy_name,
+                        symbol=signal.symbol,
+                        index_name=signal.index_name,
+                        strike=signal.strike,
+                        option_type=signal.option_type,
+                        entry_price=signal.entry_price,
+                        stop_loss=signal.stop_loss,
+                        target_1=signal.target_1,
+                        target_2=signal.target_2,
+                        confidence=signal.confidence,
+                        action=signal.action,
+                        current_price=signal.current_price,
+                        trailing_stop=signal.trailing_stop,
+                        exit_reason=signal.exit_reason,
+                        partial_exit_percent=signal.partial_exit_percent,
+                        unrealized_pnl=signal.unrealized_pnl,
+                        timestamp=signal.timestamp,
+                        reason=signal.reason,
+                        metadata={**signal.metadata, **snapshot_metadata},
+                    )
+                )
+            signals = enriched_signals
 
         for signal, trace in zip(signals, traces):
             should_send, suppressed_reason = self._should_send(signal)

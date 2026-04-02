@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from app.config import AppConfig, GammaConfig, MarketConfig, RuntimeConfig, ScalpingConfig, TelegramConfig
+from app.config import AppConfig, GammaConfig, MarketConfig, RuntimeConfig, ScalpingConfig, StreamConfig, TelegramConfig
 from app.services.decision_engine import DecisionEngine
 from app.services.exit_service import ExitService
 from app.services.replay_service import ReplayService
@@ -23,6 +23,7 @@ def _service(base_dir: Path) -> SignalService:
         market=MarketConfig("kite", "x", "y", "NSE:NIFTY 50", "NFO", "30MAR", 50, 3),
         telegram=TelegramConfig(False, "", "", "", "", "", "", 180),
         runtime=RuntimeConfig(60, "09:15", "15:30", "Asia/Kolkata", "both", "INFO", "logs/app.log", 180, False),
+        stream=StreamConfig(False, 1000, 2000, 3, 3, 5, 1, 30, True, True),
         gamma=GammaConfig(True, 6, 4, 5, 20, 0.2, 0.35, 0.12, 0.1, 45, 4, 0.4, 0.4, 0.12, 0.0015, 15, 0.05),
         scalping=ScalpingConfig(True, 8, 25, 0.2, 0.1, 2.0, 0.08, 12, 3, 0.03, 0.0015, 0.03, 8, 0.03),
     )

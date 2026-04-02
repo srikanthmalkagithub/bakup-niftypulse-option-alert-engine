@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
-import shutil
 from pathlib import Path
 
 
@@ -12,7 +12,7 @@ def _write_record(path: Path, payload: dict) -> None:
         handle.write(json.dumps(payload) + "\n")
 
 
-def test_daily_report_generates_strategy_sections():
+def test_daily_report_script_generates_trade_table_and_exports():
     base_dir = Path("logs/test_daily_report")
     if base_dir.exists():
         shutil.rmtree(base_dir)
@@ -27,10 +27,19 @@ def test_daily_report_generates_strategy_sections():
             "timestamp": "2026-04-01T09:20:00+05:30",
             "strategy_name": "gamma",
             "symbol": "NIFTY07APR22650PE",
+            "strike": 22650,
+            "option_type": "PE",
             "action": "BUY",
             "entry_price": 250.0,
-            "current_price": None,
-            "partial_exit_percent": None,
+            "confidence": 0.81,
+            "metadata": {
+                "execution_state": "ENTERED",
+                "execution_type": "MARKET",
+                "trigger_type": "BREAKOUT_EXPANSION_DOWN",
+                "market_regime": "EXPANSION_DOWN",
+                "breakout_state": "BREAKOUT_DOWN_CONFIRMED",
+                "quantity_total": 50,
+            },
         },
     )
     _write_record(
@@ -39,10 +48,12 @@ def test_daily_report_generates_strategy_sections():
             "timestamp": "2026-04-01T09:40:00+05:30",
             "strategy_name": "gamma",
             "symbol": "NIFTY07APR22650PE",
+            "strike": 22650,
+            "option_type": "PE",
             "action": "SELL",
-            "entry_price": 250.0,
             "current_price": 265.0,
-            "partial_exit_percent": None,
+            "exit_reason": "Target 2 hit",
+            "metadata": {"execution_state": "CLOSED", "quantity_total": 50},
         },
     )
     _write_record(
@@ -78,14 +89,17 @@ def test_daily_report_generates_strategy_sections():
     )
 
     report_text = (report_dir / "daily_report_2026-04-01.txt").read_text(encoding="utf-8")
-    assert "GAMMA" in report_text
-    assert "SCALP" in report_text
-    assert "Closed Trades: 1" in report_text
-    assert "Realized PnL % Total: 6.00" in report_text
+    assert "Detailed Trades" in report_text
+    assert "Summary Metrics" in report_text
+    assert "Total Trades: 1" in report_text
+    assert "Gross PnL: +750.00" in report_text
+    assert "NIFTY07APR22650PE" in report_text
     assert "Saved report to" in result.stdout
+    assert (report_dir / "daily_trade_report_2026-04-01.csv").exists()
+    assert (report_dir / "daily_trade_report_2026-04-01.json").exists()
 
 
-def test_daily_report_backfills_from_app_log():
+def test_daily_report_script_backfills_from_app_log():
     base_dir = Path("logs/test_daily_report_backfill")
     if base_dir.exists():
         shutil.rmtree(base_dir)
@@ -101,11 +115,6 @@ def test_daily_report_backfills_from_app_log():
                 "2026-04-01 14:04:29 | INFO | app.services.telegram_service | Telegram alert delivered for gamma",
                 "2026-04-01 14:10:36 | INFO | app.services.signal_service | DecisionTrace | strategy=gamma market=OPEN freshness=Fresh (0s old) active=True entry=SKIPPED exit=SELL final=SELL reason=Gamma momentum stalled sent=True suppressed=",
                 "2026-04-01 14:10:37 | INFO | app.services.telegram_service | Telegram alert delivered for gamma",
-                "2026-04-01 14:38:17 | INFO | app.services.exit_service | Opened scalp position for NIFTY2640722600PE at 251.35",
-                "2026-04-01 14:38:18 | INFO | app.services.signal_service | DecisionTrace | strategy=scalp market=OPEN freshness=Fresh (0s old) active=False entry=BUY exit=SKIPPED final=BUY reason=PE setup score 4/6, bearish bias aligned, premium in range sent=True suppressed=",
-                "2026-04-01 14:38:19 | INFO | app.services.telegram_service | Telegram alert delivered for scalp",
-                "2026-04-01 14:44:24 | INFO | app.services.signal_service | DecisionTrace | strategy=scalp market=OPEN freshness=Fresh (0s old) active=True entry=SKIPPED exit=SELL final=SELL reason=Momentum stalled for too many cycles sent=True suppressed=",
-                "2026-04-01 14:44:25 | INFO | app.services.telegram_service | Telegram alert delivered for scalp",
             ]
         ),
         encoding="utf-8",
@@ -131,7 +140,8 @@ def test_daily_report_backfills_from_app_log():
     )
 
     report_text = (report_dir / "daily_report_2026-04-01.txt").read_text(encoding="utf-8")
-    assert "Action Counts: BUY=1, HOLD=0, SELL=1, WAIT=0, NO TRADE=0" in report_text
-    assert "Closed Trades: 1" in report_text
-    assert "Incomplete" in report_text
+    assert "Warnings" in report_text
+    assert "Missing quantity for gamma:NIFTY2640722650PE" in report_text
+    assert "Total Trades: 1" in report_text
+    assert "Unmatched Trades: 0" in report_text
     assert "Saved report to" in result.stdout

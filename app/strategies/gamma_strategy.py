@@ -1,8 +1,9 @@
-﻿"""Gamma setup alert strategy."""
+"""Gamma setup alert strategy."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
 from app.config import GammaConfig, TrapFilterConfig
 from app.logger import log_trap_decision
@@ -18,7 +19,104 @@ class GammaStrategy:
     trap_config: TrapFilterConfig = field(default_factory=TrapFilterConfig)
     trap_filter_service: TrapFilterService = field(default_factory=TrapFilterService)
 
-    def evaluate(self, snapshot: MarketSnapshot) -> Signal:
+    @staticmethod
+    def _with_router_metadata(signal: Signal, routing_context: dict[str, Any] | None) -> Signal:
+        if not routing_context:
+            return signal
+
+        metadata = dict(signal.metadata)
+        metadata.update(routing_context.get("routing_metadata", {}))
+        metadata.update(routing_context.get("regime_metadata", {}))
+        metadata.update(routing_context.get("breakout_metadata", {}))
+        metadata.update(routing_context.get("combined_trap_metadata", {}))
+        metadata.update(routing_context.get("strategy_trigger_metadata", {}).get("gamma", {}))
+        return Signal(
+            strategy_name=signal.strategy_name,
+            symbol=signal.symbol,
+            index_name=signal.index_name,
+            strike=signal.strike,
+            option_type=signal.option_type,
+            entry_price=signal.entry_price,
+            stop_loss=signal.stop_loss,
+            target_1=signal.target_1,
+            target_2=signal.target_2,
+            confidence=signal.confidence,
+            action=signal.action,
+            current_price=signal.current_price,
+            trailing_stop=signal.trailing_stop,
+            exit_reason=signal.exit_reason,
+            partial_exit_percent=signal.partial_exit_percent,
+            unrealized_pnl=signal.unrealized_pnl,
+            timestamp=signal.timestamp,
+            reason=signal.reason,
+            metadata=metadata,
+        )
+
+    def _apply_routing_gate(
+        self,
+        snapshot: MarketSnapshot,
+        signal: Signal,
+        routing_context: dict[str, Any] | None,
+        enforce_routing: bool,
+    ) -> Signal:
+        merged = self._with_router_metadata(signal, routing_context)
+        if not enforce_routing or not routing_context:
+            return merged
+
+        route = routing_context.get("route_decision")
+        if route is None:
+            return merged
+
+        if route.manage_only or not route.allow_gamma:
+            reason = route.entry_block_reason or route.reason or "Gamma entry blocked by router"
+            return Signal(
+                strategy_name="gamma",
+                symbol="-",
+                index_name=snapshot.index_name,
+                strike=None,
+                option_type=None,
+                entry_price=None,
+                stop_loss=None,
+                target_1=None,
+                target_2=None,
+                confidence=max(0.2, merged.confidence - 0.15),
+                action="WAIT",
+                reason=reason,
+                metadata={**merged.metadata, "decision": "WAIT", "entry_allowed": False, "entry_block_reason": reason},
+            )
+
+        if not bool(merged.metadata.get("alignment_ok")):
+            preferred_action = str(merged.metadata.get("alignment_preferred_action") or "WAIT")
+            reason = str(merged.metadata.get("trigger_reason") or "Trigger alignment blocked gamma entry")
+            action = "NO TRADE" if preferred_action == "NO TRADE" else "WAIT"
+            return Signal(
+                strategy_name="gamma",
+                symbol="-",
+                index_name=snapshot.index_name,
+                strike=None,
+                option_type=None,
+                entry_price=None,
+                stop_loss=None,
+                target_1=None,
+                target_2=None,
+                confidence=max(0.2, min(merged.confidence, float(merged.metadata.get("trigger_confidence") or merged.confidence))),
+                action=action,
+                reason=reason,
+                metadata={
+                    **merged.metadata,
+                    "decision": action,
+                    "entry_allowed": False,
+                    "entry_block_reason": reason,
+                },
+            )
+        return merged
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        routing_context: dict[str, Any] | None = None,
+        enforce_routing: bool = True,
+    ) -> Signal:
         """Evaluate gamma-style checklist and return a structured entry signal."""
         spot = snapshot.spot.last_price
         ohlc = snapshot.spot.ohlc
@@ -92,7 +190,6 @@ class GammaStrategy:
         }
 
         score = sum(1 for passed in checklist.values() if passed)
-
         action_before = "BUY" if checklist["oi_unwinding"] and score >= self.config.buy_min_score else (
             "WAIT" if score >= self.config.wait_min_score else "NO TRADE"
         )
@@ -128,6 +225,7 @@ class GammaStrategy:
         else:
             entry = stop_loss = target_1 = target_2 = None
 
+        reward_to_risk = self.config.target_1_pct / max(self.config.stoploss_pct, 1e-6)
         signal = Signal(
             strategy_name="gamma",
             symbol=candidate_symbol,
@@ -152,6 +250,8 @@ class GammaStrategy:
                 "expiry_date": expiry_date,
                 "ce_expiry_date": snapshot.call.expiry.isoformat() if snapshot.call.expiry else None,
                 "pe_expiry_date": snapshot.put.expiry.isoformat() if snapshot.put.expiry else None,
+                "reward_to_risk": round(reward_to_risk, 2),
+                "max_premium_chase_pct": self.config.max_premium_chase_pct,
                 "checklist": checklist,
                 "ce_ltp": round(ce_ltp, 2),
                 "pe_ltp": round(pe_ltp, 2),
@@ -162,4 +262,4 @@ class GammaStrategy:
         )
 
         log_trap_decision("gamma", action_before, trap_analysis, signal.action, signal.confidence)
-        return signal
+        return self._apply_routing_gate(snapshot, signal, routing_context, enforce_routing)

@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Mapping
 
 from app.config import MarketConfig
 from app.models.market_data import MarketSnapshot, OHLC, OptionQuote, SpotQuote
+from app.services.live_market_state import LiveMarketState
 from app.utils.helpers import option_symbol, quote_key, round_to_step
 from app.utils.validators import ensure_mapping, ensure_ohlc, to_float, to_int
 
@@ -141,6 +142,27 @@ class MarketDataService:
         self._instrument_rows = filtered
         logger.info("Loaded %d NIFTY option instruments for auto symbol resolution", len(filtered))
         return filtered
+
+    def instrument_token_map(self) -> Dict[str, int]:
+        mapping: Dict[str, int] = {}
+        for row in self._load_nifty_option_rows():
+            symbol = str(row.get("tradingsymbol", "")).strip()
+            token = row.get("instrument_token")
+            if symbol and token is not None:
+                mapping[symbol] = int(token)
+        return mapping
+
+    def streaming_instrument_map(self, mode: str) -> Dict[str, int]:
+        mapping = self.instrument_token_map()
+        spot_rows = self._kite.instruments("NSE")
+        for row in spot_rows:
+            if str(row.get("tradingsymbol", "")).strip() != "NIFTY 50":
+                continue
+            token = row.get("instrument_token")
+            if token is not None:
+                mapping[self.config.underlying_symbol] = int(token)
+            break
+        return mapping
 
     def _load_symbol_expiry_map(self) -> Dict[str, date]:
         if self._symbol_expiry_map is not None:
@@ -355,6 +377,96 @@ class MarketDataService:
                 "Check broker instrument availability."
             )
 
+        return self._snapshot_from_parts(spot, all_options, call_symbol, put_symbol)
+
+    def build_snapshot_from_live_state(
+        self,
+        live_state: LiveMarketState,
+        include_watchlist: bool = False,
+        extra_symbols: List[str] | None = None,
+        strategy_name: str | None = None,
+        bucket_start: datetime | None = None,
+        bucket_end: datetime | None = None,
+    ) -> MarketSnapshot | None:
+        bucket_end = bucket_end or datetime.now()
+        bucket_start = bucket_start or (bucket_end - timedelta(seconds=1))
+
+        spot_bar = live_state.build_micro_bar(self.config.underlying_symbol, bucket_start, bucket_end)
+        if spot_bar is None:
+            return None
+
+        spot = SpotQuote(
+            symbol=self.config.underlying_symbol,
+            last_price=spot_bar.close,
+            ohlc=OHLC(
+                open=spot_bar.open,
+                high=spot_bar.high,
+                low=spot_bar.low,
+                close=spot_bar.close,
+            ),
+            quote_time=spot_bar.last_event_time,
+        )
+
+        call_symbol, put_symbol = self._option_symbols_for_spot(spot.last_price)
+        option_symbols = [call_symbol, put_symbol]
+        if include_watchlist:
+            option_symbols = [key.split(":", 1)[1] for key in self.build_option_watchlist(spot.last_price)]
+        option_symbols = self._merge_option_symbols(option_symbols, extra_symbols)
+
+        all_options: Dict[str, OptionQuote] = {}
+        for symbol in option_symbols:
+            bar = live_state.build_micro_bar(symbol, bucket_start, bucket_end)
+            if bar is None:
+                continue
+            all_options[symbol] = OptionQuote(
+                symbol=symbol,
+                last_price=bar.close,
+                oi=bar.oi,
+                ohlc=OHLC(
+                    open=bar.open,
+                    high=bar.high,
+                    low=bar.low,
+                    close=bar.close,
+                ),
+                expiry=self._expiry_for_symbol(symbol),
+                quote_time=bar.last_event_time,
+                bid_price=bar.bid_price,
+                ask_price=bar.ask_price,
+            )
+
+        if call_symbol not in all_options or put_symbol not in all_options:
+            resolved = self._auto_resolve_candidate_symbols(spot.last_price)
+            if resolved:
+                call_symbol, put_symbol, _, _ = resolved
+
+        if call_symbol not in all_options or put_symbol not in all_options:
+            return None
+
+        return self._snapshot_from_parts(spot, all_options, call_symbol, put_symbol)
+
+    def _merge_option_symbols(self, base_symbols: List[str], extra_symbols: List[str] | None = None) -> List[str]:
+        merged: list[str] = []
+        seen: set[str] = set()
+
+        for symbol in base_symbols:
+            if symbol and symbol not in seen:
+                merged.append(symbol)
+                seen.add(symbol)
+
+        for symbol in extra_symbols or []:
+            if symbol and symbol != "-" and symbol not in seen:
+                merged.append(symbol)
+                seen.add(symbol)
+
+        return merged
+
+    def _snapshot_from_parts(
+        self,
+        spot: SpotQuote,
+        all_options: Dict[str, OptionQuote],
+        call_symbol: str,
+        put_symbol: str,
+    ) -> MarketSnapshot:
         return MarketSnapshot(
             index_name=self.config.underlying_symbol,
             options_exchange=self.config.options_exchange,

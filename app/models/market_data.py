@@ -31,6 +31,8 @@ class OptionQuote:
     ohlc: OHLC
     expiry: date | None = None
     quote_time: datetime | None = None
+    bid_price: float | None = None
+    ask_price: float | None = None
 
 
 @dataclass(frozen=True)

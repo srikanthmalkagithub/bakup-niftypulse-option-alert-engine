@@ -9,6 +9,7 @@ from datetime import datetime
 
 from app.config import load_config
 from app.logger import setup_logging
+from app.services.live_runner import LiveStreamRunner
 from app.services.replay_service import ReplayService
 from app.services.signal_service import SignalService, is_market_open
 
@@ -39,6 +40,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Replay mode strategy selection (defaults to --mode/RUN_MODE)",
     )
+    parser.add_argument(
+        "--live-source",
+        choices=["poll", "stream"],
+        default=None,
+        help="Override live ingestion mode",
+    )
     return parser.parse_args()
 
 
@@ -57,6 +64,13 @@ def main() -> None:
         replay = ReplayService(service)
         replay.run(args.replay_file, replay_mode)
         logger.info("Replay completed for file=%s mode=%s", args.replay_file, replay_mode)
+        return
+
+    live_source = args.live_source or ("stream" if config.stream.enabled else "poll")
+    if live_source == "stream":
+        service.send_startup_alerts(mode)
+        runner = LiveStreamRunner(config=config, signal_service=service, market_data=service.market_data)
+        runner.run(mode)
         return
 
     service.send_startup_alerts(mode)
